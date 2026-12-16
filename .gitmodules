@@ -38,8 +38,8 @@
 	shallow = true
 [submodule "spike"]
 	path = spike
-	url = https://github.com/riscv-software-src/riscv-isa-sim.git
-	branch = master
+	url = https://github.com/Zxis233/riscv-isa-sim.git
+	branch = ibex
 	shallow = true
 [submodule "pk"]
 	path = pk

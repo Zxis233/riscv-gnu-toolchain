@@ -153,6 +153,7 @@ jobs:
                     glib2-devel \
                     libslirp-devel \
                     dtc \
+                    pkgconf-pkg-config \
                     file \
                     findutils \
                     diffutils \
@@ -171,7 +172,7 @@ jobs:
 
                   # Checkout actions run as the Ubuntu user; builds run as root
                   # in Rocky, so trust the specific shared source directories.
-                  for repo in riscv-gnu-toolchain gcc-cfi riscv-pk riscv-isa-sim; do
+                  for repo in riscv-gnu-toolchain gcc-cfi; do
                       git config --global --add safe.directory "${GITHUB_WORKSPACE}/${repo}"
                   done
 
@@ -246,7 +247,7 @@ jobs:
             - name: Checkout GNU Toolchain repository
               uses: actions/checkout@v4
               with:
-                  repository: Zxis233/riscv-gnu-toolchain
+                  ref: ${{ github.sha }}
                   path: riscv-gnu-toolchain
                   fetch-depth: 1
 
@@ -339,12 +340,14 @@ jobs:
                   LINUX_TRIPLE="riscv${XLEN}-unknown-linux-gnu"
                   PK_INSTALL_DIR="${{ env.INSTALL_PREFIX }}/${ELF_TRIPLE}"
 
-                  echo "RISCV_ARCH=${ARCH}" >> "$GITHUB_ENV"
-                  echo "RISCV_ABI=${ABI}" >> "$GITHUB_ENV"
-                  echo "RISCV_XLEN=${XLEN}" >> "$GITHUB_ENV"
-                  echo "RISCV_ELF_TRIPLE=${ELF_TRIPLE}" >> "$GITHUB_ENV"
-                  echo "RISCV_LINUX_TRIPLE=${LINUX_TRIPLE}" >> "$GITHUB_ENV"
-                  echo "RISCV_PK_INSTALL_DIR=${PK_INSTALL_DIR}" >> "$GITHUB_ENV"
+                  {
+                      echo "RISCV_ARCH=${ARCH}"
+                      echo "RISCV_ABI=${ABI}"
+                      echo "RISCV_XLEN=${XLEN}"
+                      echo "RISCV_ELF_TRIPLE=${ELF_TRIPLE}"
+                      echo "RISCV_LINUX_TRIPLE=${LINUX_TRIPLE}"
+                      echo "RISCV_PK_INSTALL_DIR=${PK_INSTALL_DIR}"
+                  } >> "$GITHUB_ENV"
 
                   echo "Resolved toolchain settings:"
                   echo "  arch=${ARCH}"
@@ -425,6 +428,10 @@ jobs:
                   fetch_submodule binutils
                   fetch_submodule newlib
                   fetch_submodule gdb
+                  # Resolve these from the selected toolchain commit, including
+                  # the fork URL in .gitmodules and the exact gitlink revisions.
+                  fetch_submodule pk
+                  fetch_submodule spike
 
                   # Checkout can create submodule directories as the host user.
                   # Trust each initialized repository before entering it as root;
@@ -433,12 +440,14 @@ jobs:
                       'git config --global --add safe.directory "$PWD"'
 
                   echo "Final submodule state:"
-                  git submodule status -- binutils newlib gdb
+                  git submodule status -- binutils newlib gdb pk spike
 
                   # Fail early before the long build if a source tree is incomplete.
                   test -x binutils/configure
                   test -x newlib/configure
                   test -x gdb/configure
+                  test -x pk/configure
+                  test -x spike/configure
 
                   echo "Required toolchain submodules are ready."
 
@@ -450,18 +459,28 @@ jobs:
                   echo "Superproject:"
                   git rev-parse HEAD
 
-                  for module in binutils newlib gdb; do
-                      echo
-                      echo "=== ${module} ==="
-                      echo "Expected:"
-                      git rev-parse "HEAD:${module}"
-
-                      echo "Checked out:"
-                      git -C "${module}" rev-parse HEAD
-
-                      echo "Remote:"
-                      git -C "${module}" remote -v
+                  for module in binutils newlib gdb pk spike; do
+                      expected=$(git rev-parse "HEAD:${module}")
+                      actual=$(git -C "${module}" rev-parse HEAD)
+                      echo "${module} $(git -C "${module}" remote get-url origin) ${actual}"
+                      if [[ "$actual" != "$expected" ]]; then
+                          echo "::error::${module} expected ${expected}, checked out ${actual}"
+                          exit 1
+                      fi
                   done
+
+                  {
+                      echo "SPIKE_COMMIT=$(git rev-parse HEAD:spike)"
+                      echo "SPIKE_REPO=$(git -C spike remote get-url origin)"
+                      echo "RISCV_PK_COMMIT=$(git rev-parse HEAD:pk)"
+                      echo "RISCV_PK_REPO=$(git -C pk remote get-url origin)"
+                  } >> "$GITHUB_ENV"
+                  {
+                      echo "### Toolchain source revisions"
+                      echo "- Toolchain \`$(git rev-parse HEAD)\`"
+                      echo "- Spike \`$(git rev-parse HEAD:spike)\`"
+                      echo "- pk \`$(git rev-parse HEAD:pk)\`"
+                  } >> "$GITHUB_STEP_SUMMARY"
 
             - name: Configure GNU Toolchain
               env:
@@ -476,10 +495,9 @@ jobs:
 
                   echo "Toolchain configure args: ${TOOLCHAIN_ARGS}"
 
-                  # Avoid pathname expansion if the user passes characters like '*'.
-                  set -f
-
-                  ./configure --prefix="${{ env.INSTALL_PREFIX }}" ${TOOLCHAIN_ARGS} \
+                  # Keep semicolons in multilib values and avoid filename expansion.
+                  read -r -a configure_args <<< "$TOOLCHAIN_ARGS"
+                  ./configure --prefix="$INSTALL_PREFIX" "${configure_args[@]}" \
                       --with-gcc-src="${GITHUB_WORKSPACE}/gcc-cfi"
 
             - name: Build GNU Toolchain
@@ -499,8 +517,9 @@ jobs:
                   df -h
                   cd riscv-gnu-toolchain
                   make clean || true
-                  cd ..
-                  rm -rf riscv-gnu-toolchain gcc-cfi
+                  # Keep the pinned pk and spike worktrees and their Git metadata.
+                  git submodule deinit -f -- binutils newlib gdb
+                  rm -rf .git/modules/{binutils,newlib,gdb} ../gcc-cfi
                   echo "=== Disk usage after cleanup ==="
                   df -h
 
@@ -538,110 +557,84 @@ jobs:
                       exit 1
                   fi
 
-            - name: Checkout pk (Proxy Kernel) repository
-              uses: actions/checkout@v4
-              with:
-                  repository: riscv-software-src/riscv-pk
-                  path: riscv-pk
-                  fetch-depth: 1
-
-            - name: Configure pk
+            - name: Package GNU Toolchain only
               run: |
-                  cd riscv-pk
+                  # Archive the compiler before installing pk or the Spike SDK.
+                  tar -C /opt -czf "$RUNNER_TEMP/riscv-gnu-toolchain_linux_glibc228.tar.gz" riscv/
+
+            - name: Build and install pk from the pinned submodule
+              run: |
+                  export PATH="${INSTALL_PREFIX}/bin:$PATH"
+                  cd riscv-gnu-toolchain/pk
+                  test "$(git rev-parse HEAD)" = "$RISCV_PK_COMMIT"
                   mkdir build
                   cd build
-                  export PATH=${{ env.INSTALL_PREFIX }}/bin:$PATH
-                  ../configure --prefix=${{ env.INSTALL_PREFIX }} --host="${RISCV_ELF_TRIPLE}"
-
-            - name: Build pk
-              run: |
-                  cd riscv-pk/build
-                  export PATH=${{ env.INSTALL_PREFIX }}/bin:$PATH
+                  ../configure --prefix="$INSTALL_PREFIX" --host="$RISCV_ELF_TRIPLE"
                   make -j"$(nproc)"
+                  make install INSTALLDIR="$RUNNER_TEMP/pk_backup/$RISCV_ELF_TRIPLE"
+                  cp -a "$RUNNER_TEMP/pk_backup/." "$INSTALL_PREFIX/"
+                  test -x "$RISCV_PK_INSTALL_DIR/bin/pk"
+                  file "$RISCV_PK_INSTALL_DIR/bin/pk"
+                  cd ..
+                  rm -rf build
               timeout-minutes: 30
 
-            - name: Install pk
+            - name: Configure Spike from the pinned submodule
               run: |
-                  cd riscv-pk/build
-                  make install
-
-            - name: Clean up pk build files
-              run: |
-                  echo "=== Disk usage before pk cleanup ==="
-                  df -h
-                  rm -rf riscv-pk
-                  echo "=== Disk usage after pk cleanup ==="
-                  df -h
-
-            - name: Verify pk installation
-              run: |
-                  ls -lh "${RISCV_PK_INSTALL_DIR}/bin/pk"
-                  file "${RISCV_PK_INSTALL_DIR}/bin/pk"
-
-            - name: Checkout Spike repository
-              uses: actions/checkout@v4
-              with:
-                  repository: riscv-software-src/riscv-isa-sim
-                  path: riscv-isa-sim
-                  fetch-depth: 1
-                  submodules: recursive
-
-            - name: Trust Spike submodule directories
-              run: |
-                  git -C riscv-isa-sim submodule foreach --recursive \
-                      'git config --global --add safe.directory "$PWD"'
-
-            - name: Configure Spike
-              run: |
-                  # Each docker exec starts a fresh shell; enable the toolset
-                  # separately for configure, build, and install.
                   source "/opt/rh/${SPIKE_HOST_TOOLSET}/enable"
                   export CC="/opt/rh/${SPIKE_HOST_TOOLSET}/root/usr/bin/gcc"
                   export CXX="/opt/rh/${SPIKE_HOST_TOOLSET}/root/usr/bin/g++"
-                  cd riscv-isa-sim
+                  cd riscv-gnu-toolchain/spike
+                  test "$(git rev-parse HEAD)" = "$SPIKE_COMMIT"
                   mkdir build
                   cd build
-                  ../configure --prefix="${{ env.INSTALL_PREFIX }}" \
+                  ../configure --prefix="$INSTALL_PREFIX" \
+                      --enable-ibex-cosim \
+                      --with-target="$RISCV_ELF_TRIPLE" \
                       --with-boost="${SPIKE_BOOST_PREFIX}" \
                       --with-boost-libdir="${SPIKE_BOOST_PREFIX}/lib" \
                       --with-boost-asio=boost_system \
                       --with-boost-regex=boost_regex
 
-                  # Fail here if detection falls back to old headers or silently
-                  # disables the Boost-backed socket interface.
+                  # Require the modern static Boost libraries on Rocky 8.
                   grep -F -- "${SPIKE_BOOST_PREFIX}/include" Makefile
                   grep -F -- "${SPIKE_BOOST_PREFIX}/lib" Makefile
                   grep -E '^#define HAVE_BOOST_ASIO([[:space:]]|$)' config.h
                   grep -E '^#define HAVE_BOOST_REGEX([[:space:]]|$)' config.h
+                  grep -Fx '#define RISCV_ENABLE_IBEX_COSIM 1' config.h
+                  grep -Fx "#define TARGET_ARCH \"$RISCV_ELF_TRIPLE\"" config.h
 
-            - name: Build Spike
+            - name: Build and test Spike
               run: |
                   source "/opt/rh/${SPIKE_HOST_TOOLSET}/enable"
-                  cd riscv-isa-sim/build
+                  cd riscv-gnu-toolchain/spike/build
                   make -j"$(nproc)"
+                  make -j"$(nproc)" check
               timeout-minutes: 60
 
-            - name: Install Spike
+            - name: Install Spike and verify the Ibex SDK
               run: |
                   source "/opt/rh/${SPIKE_HOST_TOOLSET}/enable"
-                  cd riscv-isa-sim/build
-                  make install
-
-            - name: Clean up Spike build files
-              run: |
-                  echo "=== Disk usage before Spike cleanup ==="
-                  df -h
-                  rm -rf riscv-isa-sim
-                  echo "=== Disk usage after Spike cleanup ==="
-                  df -h
-
-            - name: Verify Spike installation
-              run: |
-                  "${{ env.INSTALL_PREFIX }}/bin/spike" --help
-                  echo "Spike version:"
-                  "${{ env.INSTALL_PREFIX }}/bin/spike" --version || true
-                  file "${{ env.INSTALL_PREFIX }}/bin/spike"
-                  ldd "${{ env.INSTALL_PREFIX }}/bin/spike" || true
+                  # Only override the install destination after linking with the final prefix.
+                  make -C riscv-gnu-toolchain/spike/build install INSTALLDIR="$RUNNER_TEMP/spike"
+                  cp -a "$RUNNER_TEMP/spike/." "$INSTALL_PREFIX/"
+                  rm -rf riscv-gnu-toolchain/spike/build
+                  "$INSTALL_PREFIX/bin/spike" --help 2>&1 | grep -F -- '--ibex-cosim'
+                  export PKG_CONFIG_PATH="$INSTALL_PREFIX/lib/pkgconfig"
+                  packages=(riscv-riscv riscv-disasm riscv-fdt riscv-fesvr)
+                  pkg-config --print-errors --exists "${packages[@]}"
+                  read -ra flags <<<"$(pkg-config --cflags --libs "${packages[@]}")"
+                  cat > "$RUNNER_TEMP/ibex-sdk.cc" <<'EOF'
+                  #include <riscv/processor.h>
+                  int main() {
+                      cfg_t cfg;
+                      cfg.ibex.emplace();
+                      isa_parser_t isa("rv32im_zicsr_zifencei_zicfiss_zicfilp", "MSU", true);
+                      return isa.get_max_xlen() == 32 ? 0 : 1;
+                  }
+                  EOF
+                  g++ -std=c++20 "$RUNNER_TEMP/ibex-sdk.cc" "${flags[@]}" -o "$RUNNER_TEMP/ibex-sdk"
+                  "$RUNNER_TEMP/ibex-sdk"
 
             - name: Check required glibc versions again after Spike
               run: |
@@ -666,68 +659,12 @@ jobs:
 
             - name: List installed binaries
               run: |
-                  echo "=== Installed binaries ==="
-                  ls -lh ${{ env.INSTALL_PREFIX }}/bin/ | awk 'NR <= 20 { print }'
-                  echo "=== Total files ==="
-                  ls ${{ env.INSTALL_PREFIX }}/bin/ | wc -l
+                  find "$INSTALL_PREFIX/bin" -maxdepth 1 -type f -printf '%f\n' | sort | awk 'NR <= 20 { print } END { print NR, "binaries" }'
 
-            - name: Create backup directory and copy Spike files
+            - name: Package the complete Spike and pk installations
               run: |
-                  mkdir -p /tmp/spike/bin
-                  mkdir -p /tmp/spike/lib
-                  mkdir -p /tmp/spike/include
-                  mkdir -p "/tmp/pk_backup/${RISCV_ELF_TRIPLE}/bin"
-
-                  cp ${{ env.INSTALL_PREFIX }}/bin/spike* /tmp/spike/bin/ 2>/dev/null || true
-                  cp -r ${{ env.INSTALL_PREFIX }}/lib/libspike* /tmp/spike/lib/ 2>/dev/null || true
-                  cp -r ${{ env.INSTALL_PREFIX }}/lib/libriscv* /tmp/spike/lib/ 2>/dev/null || true
-                  cp -r ${{ env.INSTALL_PREFIX }}/include/spike /tmp/spike/include/ 2>/dev/null || true
-
-                  cp "${RISCV_PK_INSTALL_DIR}/bin/pk" "/tmp/pk_backup/${RISCV_ELF_TRIPLE}/bin/" 2>/dev/null || true
-                  cp "${RISCV_PK_INSTALL_DIR}/bin/bbl" "/tmp/pk_backup/${RISCV_ELF_TRIPLE}/bin/" 2>/dev/null || true
-
-                  echo "=== Spike files backed up ==="
-                  find /tmp/spike -type f
-                  echo "=== pk files backed up ==="
-                  find /tmp/pk_backup -type f
-
-            - name: Remove Spike files from installation
-              run: |
-                  rm -f ${{ env.INSTALL_PREFIX }}/bin/spike*
-                  rm -f ${{ env.INSTALL_PREFIX }}/lib/libspike*
-                  rm -f ${{ env.INSTALL_PREFIX }}/lib/libriscv*
-                  rm -rf ${{ env.INSTALL_PREFIX }}/include/spike
-
-                  rm -f "${RISCV_PK_INSTALL_DIR}/bin/pk"
-                  rm -f "${RISCV_PK_INSTALL_DIR}/bin/bbl"
-
-            - name: Package GNU Toolchain only
-              run: |
-                  cd /opt
-                  tar -czf riscv-gnu-toolchain_linux_glibc228.tar.gz riscv/
-                  ls -lh riscv-gnu-toolchain_linux_glibc228.tar.gz
-
-            - name: Restore Spike files
-              run: |
-                  cp -r /tmp/spike/bin/* ${{ env.INSTALL_PREFIX }}/bin/ 2>/dev/null || true
-                  cp -r /tmp/spike/lib/* ${{ env.INSTALL_PREFIX }}/lib/ 2>/dev/null || true
-                  cp -r /tmp/spike/include/* ${{ env.INSTALL_PREFIX }}/include/ 2>/dev/null || true
-
-                  cp -r "/tmp/pk_backup/${RISCV_ELF_TRIPLE}"/* "${RISCV_PK_INSTALL_DIR}/" 2>/dev/null || true
-
-            - name: Package Spike only
-              run: |
-                  cd /tmp
-                  tar -czf spike-riscv-simulator_linux_glibc228.tar.gz spike/
-                  mv spike-riscv-simulator_linux_glibc228.tar.gz /opt/
-                  ls -lh /opt/spike-riscv-simulator_linux_glibc228.tar.gz
-
-            - name: Package pk only
-              run: |
-                  cd /tmp
-                  tar -czf riscv-pk_linux_glibc228.tar.gz pk_backup/
-                  mv riscv-pk_linux_glibc228.tar.gz /opt/
-                  ls -lh /opt/riscv-pk_linux_glibc228.tar.gz
+                  tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/spike-riscv-simulator_linux_glibc228.tar.gz" spike/
+                  tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/riscv-pk_linux_glibc228.tar.gz" pk_backup/
 
             - name: Verify packaged Spike without GCC Toolset
               shell: bash
@@ -739,7 +676,7 @@ jobs:
                       --env INSTALL_PREFIX \
                       --env SPIKE_HOST_TOOLSET \
                       --env SPIKE_BOOST_PREFIX \
-                      --volume /opt/spike-riscv-simulator_linux_glibc228.tar.gz:/tmp/spike.tar.gz:ro \
+                      --volume "$RUNNER_TEMP/spike-riscv-simulator_linux_glibc228.tar.gz:/tmp/spike.tar.gz:ro" \
                       "${BUILD_IMAGE}" bash --noprofile --norc -eo pipefail <<'EOF'
                   # The fresh image does not inherit the build container's
                   # enabled repositories; Rocky 8 provides dtc in PowerTools.
@@ -756,7 +693,7 @@ jobs:
                   cp -a /tmp/spike/. "${INSTALL_PREFIX}/"
 
                   echo "=== Spike runtime dependencies on Rocky Linux 8.10 ==="
-                  ldd "${INSTALL_PREFIX}/bin/spike" | tee /tmp/spike-runtime-dependencies.txt
+                  ldd "${INSTALL_PREFIX}/bin/spike" "${INSTALL_PREFIX}/lib/libriscv.so" | tee /tmp/spike-runtime-dependencies.txt
                   if grep -E 'not found|/opt/rh/|libboost_' /tmp/spike-runtime-dependencies.txt; then
                       echo "ERROR: Spike requires missing libraries, GCC Toolset, or shared Boost at runtime." >&2
                       exit 1
@@ -764,28 +701,28 @@ jobs:
 
                   # Resolve lazy-bound symbols as well, including C++ ABI
                   # symbols, before accepting the packaged executable.
-                  LD_BIND_NOW=1 "${INSTALL_PREFIX}/bin/spike" --help
+                  LD_BIND_NOW=1 "${INSTALL_PREFIX}/bin/spike" --help 2>&1 | grep -F -- '--ibex-cosim'
                   EOF
 
             - name: Upload GNU Toolchain artifact
               uses: actions/upload-artifact@v4
               with:
                   name: riscv-gnu-toolchain_linux_glibc228
-                  path: /opt/riscv-gnu-toolchain_linux_glibc228.tar.gz
+                  path: ${{ runner.temp }}/riscv-gnu-toolchain_linux_glibc228.tar.gz
                   retention-days: 30
 
             - name: Upload Spike artifact
               uses: actions/upload-artifact@v4
               with:
                   name: spike-riscv-simulator_linux_glibc228
-                  path: /opt/spike-riscv-simulator_linux_glibc228.tar.gz
+                  path: ${{ runner.temp }}/spike-riscv-simulator_linux_glibc228.tar.gz
                   retention-days: 30
 
             - name: Upload pk artifact
               uses: actions/upload-artifact@v4
               with:
                   name: riscv-pk_linux_glibc228
-                  path: /opt/riscv-pk_linux_glibc228.tar.gz
+                  path: ${{ runner.temp }}/riscv-pk_linux_glibc228.tar.gz
                   retention-days: 30
 
             - name: Generate release info
@@ -825,6 +762,7 @@ jobs:
                   ## Included Components
 
                   ### 1. RISC-V GNU Toolchain
+                  - **Toolchain commit:** \`${GITHUB_SHA}\`
                   - **File:** \`riscv-gnu-toolchain_linux_glibc228.tar.gz\`
                   - **Architecture:** ${ARCH}
                   - **ABI:** ${ABI}
@@ -834,12 +772,14 @@ jobs:
 
                   ### 2. Spike ISA Simulator
                   - **File:** \`spike-riscv-simulator_linux_glibc228.tar.gz\`
-                  - **Description:** RISC-V ISA Simulator
+                  - **Source:** \`${SPIKE_REPO}\` at \`${SPIKE_COMMIT}\`
+                  - **Includes:** Spike with \`--ibex-cosim\`, C++ headers, libraries and pkg-config files
                   - **Host C/C++ Toolset:** \`${SPIKE_HOST_TOOLSET}\`
                   - **Boost:** \`${SPIKE_BOOST_VERSION}\` (Regex/System statically linked)
                   - **Runtime check:** Starts in Rocky Linux 8.10 without GCC Toolset
 
                   ### 3. Proxy Kernel (pk)
+                  - **Source:** \`${RISCV_PK_REPO}\` at \`${RISCV_PK_COMMIT}\`
                   - **File:** \`riscv-pk_linux_glibc228.tar.gz\`
                   - **Description:** Lightweight proxy kernel for Spike
 
@@ -851,6 +791,7 @@ jobs:
 
                   tar -xzf spike-riscv-simulator_linux_glibc228.tar.gz
                   cp -r spike/* /opt/riscv/
+                  export PKG_CONFIG_PATH=/opt/riscv/lib/pkgconfig\${PKG_CONFIG_PATH:+:\$PKG_CONFIG_PATH}
 
                   tar -xzf riscv-pk_linux_glibc228.tar.gz
                   cp -r pk_backup/${ELF_TRIPLE}/* /opt/riscv/${ELF_TRIPLE}/
@@ -867,24 +808,28 @@ jobs:
                   - Do not rebuild this release on ubuntu-latest if you need Rocky Linux 8 compatibility.
                   EOF
 
-                  echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-                  echo "release_title=${RELEASE_TITLE}" >> "$GITHUB_OUTPUT"
-                  echo "release_date=${RELEASE_DATE}" >> "$GITHUB_OUTPUT"
-                  echo "release_time=${RELEASE_TIME}" >> "$GITHUB_OUTPUT"
+                  {
+                      echo "release_tag=${RELEASE_TAG}"
+                      echo "release_title=${RELEASE_TITLE}"
+                      echo "release_date=${RELEASE_DATE}"
+                      echo "release_time=${RELEASE_TIME}"
+                  } >> "$GITHUB_OUTPUT"
 
                   cat /tmp/release_notes.md
 
             - name: Create Automatic Release
               if: ${{ inputs.release_mode != 'none' }}
-              uses: softprops/action-gh-release@v1
+              uses: softprops/action-gh-release@v2
               with:
+                  target_commitish: ${{ github.sha }}
+                  fail_on_unmatched_files: true
                   tag_name: ${{ steps.release_info.outputs.release_tag }}
                   name: ${{ steps.release_info.outputs.release_title }}
                   body_path: /tmp/release_notes.md
                   files: |
-                      /opt/riscv-gnu-toolchain_linux_glibc228.tar.gz
-                      /opt/spike-riscv-simulator_linux_glibc228.tar.gz
-                      /opt/riscv-pk_linux_glibc228.tar.gz
+                      ${{ runner.temp }}/riscv-gnu-toolchain_linux_glibc228.tar.gz
+                      ${{ runner.temp }}/spike-riscv-simulator_linux_glibc228.tar.gz
+                      ${{ runner.temp }}/riscv-pk_linux_glibc228.tar.gz
                   draft: false
                   prerelease: ${{ inputs.release_mode == 'prerelease' }}
                   make_latest: false
